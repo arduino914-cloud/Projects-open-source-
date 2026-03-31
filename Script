@@ -1,0 +1,40 @@
+# FinixOS v7.0
+
+**FinixOS** adalah sistem operasi mini berbasis teks yang ditulis dalam bahasa C. Proyek ini dibuat sebagai sarana belajar sistem operasi, manajemen memori, jaringan, keamanan, dan pengembangan perangkat lunak tingkat rendah. FinixOS berjalan di terminal dan mendukung berbagai fitur seperti multi-user, firewall, network tools, dan game sederhana.
+
+---
+
+## ✨ Fitur
+
+- **Multi-user system** dengan sistem izin (root, wheel, users, guests)
+- **Memory management** dengan reference counting dan slab allocator
+- **Firewall** dengan aturan port (allow/deny)
+- **Network tools** (netstat, nmap, ping, ifconfig, curl, wget)
+- **System monitoring** (CPU, RAM, disk, baterai, informasi Android)
+- **Package manager** (wrapper untuk APT dan proot-distro)
+- **Basic antivirus** scanner untuk file mencurigakan
+- **Multi-language** (Indonesia dan Inggris)
+- **Crash recovery system** dengan setjmp/longjmp
+- **Games** (tebak angka dan Tic-Tac-Toe)
+- **Prayer reminder** dan kalender
+- **Command history**
+
+---
+
+## 🚀 Cara Menjalankan
+
+### Persyaratan
+
+- Sistem operasi **Linux** (Ubuntu, Debian, Fedora, Arch) atau **Termux** (Android)
+- Compiler **GCC**
+
+### Langkah Instalasi
+
+1. **Clone repository**
+   ```bash
+   git clone https://github.com/username/FinixOS.git
+   cd FinixOS
+
+tambahan
+username = root
+pasword = finix123
