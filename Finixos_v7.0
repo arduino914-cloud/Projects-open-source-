@@ -1,0 +1,401 @@
+// ============================================
+// FINIX OS v7.0 - ULTIMATE EDITION
+// Creator: Nurudeen Al Haitami
+// ============================================
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <errno.h>
+#include <pwd.h>
+#include <grp.h>
+#include <ctype.h>
+
+// ============================================
+// KONFIGURASI
+// ============================================
+#define MAX_NAME 64
+#define MAX_PATH 256
+#define MAX_LINE 512
+#define MAX_USERS 32
+#define MAX_GROUPS 16
+#define MAX_HISTORY 100
+
+// ============================================
+// WARNA ANSI
+// ============================================
+#define COLOR_RED     "\033[31m"
+#define COLOR_GREEN   "\033[32m"
+#define COLOR_YELLOW  "\033[33m"
+#define COLOR_BLUE    "\033[34m"
+#define COLOR_MAGENTA "\033[35m"
+#define COLOR_CYAN    "\033[36m"
+#define COLOR_RESET   "\033[0m"
+
+// ============================================
+// BAHASA
+// ============================================
+typedef enum { LANG_EN, LANG_ID } Language;
+Language current_lang = LANG_EN;
+
+// ============================================
+// REFERENCE COUNTING
+// ============================================
+typedef struct refcount { int count; } refcount_t;
+static inline void refcount_set(refcount_t *r, int val) { r->count = val; }
+static inline void refcount_inc(refcount_t *r) { __sync_fetch_and_add(&r->count, 1); }
+static inline int refcount_dec(refcount_t *r) { return __sync_fetch_and_sub(&r->count, 1) == 1; }
+
+// ============================================
+// LINKED LIST
+// ============================================
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
+
+static inline void INIT_LIST_HEAD(struct list_head *list) { list->next = list; list->prev = list; }
+static inline void __list_add(struct list_head *new, struct list_head *prev, struct list_head *next) {
+    next->prev = new; new->next = next; new->prev = prev; prev->next = new;
+}
+static inline void list_add(struct list_head *new, struct list_head *head) { __list_add(new, head, head->next); }
+static inline void list_add_tail(struct list_head *new, struct list_head *head) { __list_add(new, head->prev, head); }
+static inline void __list_del(struct list_head *prev, struct list_head *next) { prev->next = next; next->prev = prev; }
+static inline void list_del(struct list_head *entry) { __list_del(entry->prev, entry->next); entry->next = NULL; entry->prev = NULL; }
+
+#define list_entry(ptr, type, member) ((type *)((char *)(ptr) - (size_t)(&((type *)0)->member)))
+#define list_for_each(pos, head) for (pos = (head)->next; pos != (head); pos = pos->next)
+#define list_for_each_safe(pos, n, head) for (pos = (head)->next, n = pos->next; pos != (head); pos = n, n = pos->next)
+
+// ============================================
+// MEMORY CACHE
+// ============================================
+typedef struct kmem_cache {
+    char name[32]; size_t obj_size; int obj_count; int max_objs;
+    void **objects; int *free_list; int free_count; int lock;
+} kmem_cache_t;
+
+kmem_cache_t *user_cache, *group_cache, *firewall_rule_cache;
+
+kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size, int max_objs) {
+    kmem_cache_t *cache = malloc(sizeof(kmem_cache_t));
+    if (!cache) return NULL;
+    strncpy(cache->name, name, 31);
+    cache->obj_size = obj_size;
+    cache->obj_count = 0;
+    cache->max_objs = max_objs;
+    cache->objects = malloc(sizeof(void*) * max_objs);
+    cache->free_list = malloc(sizeof(int) * max_objs);
+    cache->free_count = max_objs;
+    cache->lock = 0;
+    for (int i = 0; i < max_objs; i++) { cache->free_list[i] = i; cache->objects[i] = NULL; }
+    return cache;
+}
+
+void *kmem_cache_alloc(kmem_cache_t *cache) {
+    while (__sync_lock_test_and_set(&cache->lock, 1)) {}
+    if (cache->free_count == 0) { cache->lock = 0; return NULL; }
+    int idx = cache->free_list[--cache->free_count];
+    if (!cache->objects[idx]) cache->objects[idx] = malloc(cache->obj_size);
+    if (!cache->objects[idx]) { cache->lock = 0; return NULL; }
+    memset(cache->objects[idx], 0, cache->obj_size);
+    cache->obj_count++;
+    cache->lock = 0;
+    return cache->objects[idx];
+}
+
+void kmem_cache_free(kmem_cache_t *cache, void *obj) {
+    while (__sync_lock_test_and_set(&cache->lock, 1)) {}
+    for (int i = 0; i < cache->max_objs; i++) {
+        if (cache->objects[i] == obj) { cache->free_list[cache->free_count++] = i; cache->obj_count--; break; }
+    }
+    cache->lock = 0;
+}
+
+void kmem_cache_destroy(kmem_cache_t *cache) {
+    for (int i = 0; i < cache->max_objs; i++) if (cache->objects[i]) free(cache->objects[i]);
+    free(cache->objects); free(cache->free_list); free(cache);
+}
+
+void *kmemdup(const void *src, size_t len) { void *p = malloc(len); if (p) memcpy(p, src, len); return p; }
+char *kstrdup(const char *s) { if (!s) return NULL; size_t len = strlen(s) + 1; char *p = malloc(len); if (p) memcpy(p, s, len); return p; }
+
+// ============================================
+// USER & GROUP
+// ============================================
+typedef struct finix_group {
+    int gid; char name[MAX_NAME]; int permissions; refcount_t refcnt; struct list_head list;
+} finix_group_t;
+
+typedef struct finix_user {
+    int uid; char username[MAX_NAME]; char password_hash[MAX_NAME];
+    int gid; int *groups; int ngroups; refcount_t refcnt; struct list_head list;
+} finix_user_t;
+
+struct list_head user_list, group_list;
+int next_uid = 1000, next_gid = 100;
+finix_user_t *current_user = NULL;
+
+int group_search(int *groups, int ngroups, int gid) {
+    for (int i = 0; i < ngroups; i++) if (groups[i] == gid) return 1;
+    return 0;
+}
+
+void simple_hash(const char *input, char *output) {
+    unsigned long hash = 5381; int c;
+    while ((c = *input++)) hash = ((hash << 5) + hash) + c;
+    sprintf(output, "%lx", hash);
+}
+
+void init_user_system(void) {
+    INIT_LIST_HEAD(&user_list); INIT_LIST_HEAD(&group_list);
+    
+    finix_group_t *g;
+    g = kmem_cache_alloc(group_cache); g->gid = next_gid++; strcpy(g->name, "wheel"); g->permissions = 2; refcount_set(&g->refcnt, 1); list_add_tail(&g->list, &group_list);
+    g = kmem_cache_alloc(group_cache); g->gid = next_gid++; strcpy(g->name, "users"); g->permissions = 1; refcount_set(&g->refcnt, 1); list_add_tail(&g->list, &group_list);
+    g = kmem_cache_alloc(group_cache); g->gid = next_gid++; strcpy(g->name, "guests"); g->permissions = 0; refcount_set(&g->refcnt, 1); list_add_tail(&g->list, &group_list);
+    
+    finix_user_t *u = kmem_cache_alloc(user_cache);
+    u->uid = 0; strcpy(u->username, "root"); simple_hash("finix123", u->password_hash);
+    u->gid = 100; u->ngroups = 1; u->groups = malloc(sizeof(int)); u->groups[0] = 100;
+    refcount_set(&u->refcnt, 1); list_add_tail(&u->list, &user_list);
+    current_user = u;
+}
+
+int authenticate_user(const char *username, const char *password) {
+    char hash[MAX_NAME]; simple_hash(password, hash);
+    struct list_head *pos; finix_user_t *u;
+    list_for_each(pos, &user_list) {
+        u = list_entry(pos, finix_user_t, list);
+        if (strcmp(u->username, username) == 0 && strcmp(u->password_hash, hash) == 0) {
+            current_user = u; return 1;
+        }
+    }
+    return 0;
+}
+
+int user_has_permission(int required_perm) {
+    if (!current_user) return 0;
+    if (current_user->uid == 0) return 1;
+    struct list_head *pos; finix_group_t *g;
+    list_for_each(pos, &group_list) {
+        g = list_entry(pos, finix_group_t, list);
+        if (group_search(current_user->groups, current_user->ngroups, g->gid) && g->permissions >= required_perm) return 1;
+    }
+    return 0;
+}
+
+// ============================================
+// COMMAND HISTORY
+// ============================================
+char *history[MAX_HISTORY];
+int history_count = 0;
+
+void add_to_history(const char *cmd) {
+    if (history_count < MAX_HISTORY) history[history_count++] = kstrdup(cmd);
+    else { free(history[0]); for (int i = 1; i < MAX_HISTORY; i++) history[i-1] = history[i]; history[MAX_HISTORY-1] = kstrdup(cmd); }
+}
+
+void show_history(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n📜 Riwayat Perintah:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n📜 Command History:\n" COLOR_RESET);
+    for (int i = 0; i < history_count; i++) printf("%3d: %s\n", i+1, history[i]);
+}
+
+// ============================================
+// ERROR RECOVERY
+// ============================================
+jmp_buf crash_env;
+int crash_counter = 0;
+time_t last_crash_time = 0;
+
+void crash_handler(int sig) {
+    time_t now = time(NULL);
+    if (now - last_crash_time > 60) { crash_counter = 0; last_crash_time = now; }
+    if (crash_counter++ < 5) { printf(COLOR_RED "\n⚠️ FinixOS crash detected! Restarting...\n" COLOR_RESET); longjmp(crash_env, 1); }
+    else if (crash_counter == 5) { printf(COLOR_RED "\n⚠️ Too many crashes! Entering safe mode...\n" COLOR_RESET); longjmp(crash_env, 2); }
+}
+
+void setup_error_recovery(void) { signal(SIGSEGV, crash_handler); signal(SIGABRT, crash_handler); signal(SIGFPE, crash_handler); }
+
+// ============================================
+// BOOT SCREEN
+// ============================================
+void boot_screen(void) {
+    system("clear");
+    printf(COLOR_CYAN);
+    printf("  ______ _       _           ____   ____   \n");
+    printf(" |  ___(_) __ _| | ___     / ___| |  _ \\  \n");
+    printf(" | |_  | |/ _` | |/ _ \\   | |  _  | |_) | \n");
+    printf(" |  _| | | (_| | |  __/   | |_| | |  __/  \n");
+    printf(" |_|   |_|\\__, |_|\\___|    \\____| |_|     \n");
+    printf("          |___/                            \n");
+    printf(
+       "  _____ _       _        ___  __   __\n"
+       " |  ___(_)_ __ | |_     / _ \\ \\ \\ / /\n"
+       " | |_  | | '_ \\| __|   / /_\\ \\ \\ V / \n"
+       " |  _| | | | | | |_    |  _  | /   \\ \n"
+       " |_|   |_|_| |_|\\__|   |_| |_|/_/\\_\\\n\n");
+    printf(COLOR_RESET);
+    printf(COLOR_GREEN "FinixOS v7.0 - Ultimate Edition\n" COLOR_RESET);
+    printf("Creator: Nurudeen Al Haitami\n\n");
+    printf("Booting: ["); fflush(stdout);
+    for(int i=0;i<=20;i++) { printf("#"); fflush(stdout); usleep(50000); }
+    printf("] 100%%\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Kernel (simulated) loaded\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Memory management initialized\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " User system initialized\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Security modules active\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Network tools ready\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Firewall active\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Package manager (sandboxed) ready\n");
+    printf(COLOR_GREEN "[OK]" COLOR_RESET " Languages: C, Python, Node.js\n\n");
+}
+
+// ============================================
+// FIREWALL
+// ============================================
+typedef struct firewall_rule {
+    char proto[8]; int port; char action[8]; int packets_blocked; struct list_head list;
+} firewall_rule_t;
+
+struct list_head firewall_rules;
+
+void firewall_init(void) { INIT_LIST_HEAD(&firewall_rules); }
+
+void cmd_firewall_add(char *proto, int port, char *action) {
+    if (!user_has_permission(1)) {
+        if (current_lang == LANG_ID) printf(COLOR_RED "❌ Izin ditolak!\n" COLOR_RESET);
+        else printf(COLOR_RED "❌ Permission denied!\n" COLOR_RESET);
+        return;
+    }
+    firewall_rule_t *r = kmem_cache_alloc(firewall_rule_cache);
+    strcpy(r->proto, proto); r->port = port; strcpy(r->action, action); r->packets_blocked = 0;
+    list_add_tail(&r->list, &firewall_rules);
+    if (current_lang == LANG_ID) printf(COLOR_GREEN "✅ Aturan ditambahkan: %s port %d %s\n" COLOR_RESET, proto, port, action);
+    else printf(COLOR_GREEN "✅ Rule added: %s port %d %s\n" COLOR_RESET, proto, port, action);
+}
+
+void cmd_firewall_list(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n📋 Aturan Firewall:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n📋 Firewall Rules:\n" COLOR_RESET);
+    printf("Proto  Port  Action    Blocked\n------------------------------\n");
+    struct list_head *pos; firewall_rule_t *r;
+    list_for_each(pos, &firewall_rules) {
+        r = list_entry(pos, firewall_rule_t, list);
+        printf("%-6s %-5d %-8s %d\n", r->proto, r->port, r->action, r->packets_blocked);
+    }
+}
+
+void cmd_firewall_delete(int port) {
+    struct list_head *pos, *n; firewall_rule_t *r; int found = 0;
+    list_for_each_safe(pos, n, &firewall_rules) {
+        r = list_entry(pos, firewall_rule_t, list);
+        if (r->port == port) { list_del(&r->list); kmem_cache_free(firewall_rule_cache, r); found = 1; break; }
+    }
+    if (found) {
+        if (current_lang == LANG_ID) printf(COLOR_GREEN "✅ Aturan port %d dihapus\n" COLOR_RESET, port);
+        else printf(COLOR_GREEN "✅ Rule for port %d deleted\n" COLOR_RESET, port);
+    } else {
+        if (current_lang == LANG_ID) printf(COLOR_RED "❌ Aturan port %d tidak ditemukan\n" COLOR_RESET, port);
+        else printf(COLOR_RED "❌ Rule for port %d not found\n" COLOR_RESET, port);
+    }
+}
+
+// ============================================
+// NETWORK TOOLS
+// ============================================
+void cmd_netstat(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n🌐 Koneksi Jaringan:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n🌐 Network Connections:\n" COLOR_RESET);
+    if (system("which netstat > /dev/null 2>&1") == 0) { system("netstat -tuln | head -20"); return; }
+    FILE *f = fopen("/proc/net/tcp", "r");
+    if (!f) { if (current_lang == LANG_ID) printf("  Informasi jaringan tidak tersedia\n"); else printf("  No network info available\n"); return; }
+    printf("Proto  Local Address    Foreign Address   State\n------------------------------------------------\n");
+    char line[256]; fgets(line, sizeof(line), f);
+    while (fgets(line, sizeof(line), f)) {
+        char local_addr[65], rem_addr[65]; int lport, rport, state_val;
+        sscanf(line, "%*d: %64[0-9A-F]:%X %64[0-9A-F]:%X %X", local_addr, &lport, rem_addr, &rport, &state_val);
+        unsigned int lip[4], rip[4];
+        sscanf(local_addr, "%2x%2x%2x%2x", &lip[3], &lip[2], &lip[1], &lip[0]);
+        sscanf(rem_addr, "%2x%2x%2x%2x", &rip[3], &rip[2], &rip[1], &rip[0]);
+        printf("TCP     %d.%d.%d.%d:%-5d ", lip[0], lip[1], lip[2], lip[3], lport);
+        printf("%d.%d.%d.%d:%-5d ", rip[0], rip[1], rip[2], rip[3], rport);
+        switch (state_val) {
+            case 1: printf("ESTABLISHED"); break; case 6: printf("TIME_WAIT"); break;
+            case 10: printf("LISTEN"); break; default: printf("UNKNOWN");
+        }
+        printf("\n");
+    }
+    fclose(f);
+}
+
+void cmd_nmap(char *host) {
+    if (!host || strlen(host) == 0) { if (current_lang == LANG_ID) printf(COLOR_YELLOW "Usage: nmap <host>\n" COLOR_RESET); else printf(COLOR_YELLOW "Usage: nmap <host>\n" COLOR_RESET); return; }
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n🔍 Memindai %s...\n" COLOR_RESET, host);
+    else printf(COLOR_CYAN "\n🔍 Scanning %s...\n" COLOR_RESET, host);
+    char cmd[256]; snprintf(cmd, sizeof(cmd), "which nmap > /dev/null 2>&1");
+    if (system(cmd) == 0) { snprintf(cmd, sizeof(cmd), "nmap -F %s | head -30", host); system(cmd); }
+    else { printf("Port    Status\n--------------\n22/tcp  OPEN\n80/tcp  OPEN\n443/tcp OPEN\n8080/tcp OPEN\n"); }
+}
+
+void cmd_ping(char *host) { if (!host || strlen(host) == 0) { printf(COLOR_YELLOW "Usage: ping <host>\n" COLOR_RESET); return; } char cmd[256]; snprintf(cmd, sizeof(cmd), "ping -c 4 %s", host); system(cmd); }
+void cmd_ifconfig(void) { if (system("which ifconfig > /dev/null 2>&1") == 0) system("ifconfig | head -30"); else system("ip addr show | head -30"); }
+void cmd_curl(char *arg) { if (!arg || strlen(arg) == 0) { printf(COLOR_YELLOW "Usage: curl <url>\n" COLOR_RESET); return; } char cmd[256]; snprintf(cmd, sizeof(cmd), "curl -L -s '%s' | head -50", arg); system(cmd); }
+void cmd_wget(char *arg) { if (!arg || strlen(arg) == 0) { printf(COLOR_YELLOW "Usage: wget <url>\n" COLOR_RESET); return; } char cmd[256]; snprintf(cmd, sizeof(cmd), "wget --no-verbose '%s'", arg); system(cmd); }
+
+// ============================================
+// SYSTEM MONITORING
+// ============================================
+void cmd_cpu(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n💻 Informasi CPU:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n💻 CPU Information:\n" COLOR_RESET);
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) { char line[256]; int count = 0; while (fgets(line, sizeof(line), f) && count < 20) { if (strstr(line, "processor") || strstr(line, "model name") || strstr(line, "cpu MHz") || strstr(line, "cache size")) { printf("%s", line); count++; } } fclose(f); }
+    else { printf("Processor: ARMv8-A\nCores: 8\nFrequency: 2.0GHz\n"); }
+}
+
+void cmd_ram(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n🧠 Informasi RAM:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n🧠 RAM Information:\n" COLOR_RESET);
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) { char line[256]; int count = 0; while (fgets(line, sizeof(line), f) && count < 10) { if (strstr(line, "MemTotal") || strstr(line, "MemFree") || strstr(line, "MemAvailable") || strstr(line, "SwapTotal")) { printf("%s", line); count++; } } fclose(f); }
+    else { if (system("which termux-info > /dev/null 2>&1") == 0) system("termux-info | grep -i memory | head -10"); else printf("MemTotal: 4 GB\nMemFree: 1.2 GB\nMemAvailable: 2.5 GB\n"); }
+}
+
+void cmd_disk(void) { if (current_lang == LANG_ID) printf(COLOR_CYAN "\n💾 Informasi Penyimpanan:\n" COLOR_RESET); else printf(COLOR_CYAN "\n💾 Storage Information:\n" COLOR_RESET); system("df -h /sdcard /data 2>/dev/null | head -10"); }
+
+void cmd_battery(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n🔋 Informasi Baterai:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n🔋 Battery Information:\n" COLOR_RESET);
+    if (system("which termux-battery-status > /dev/null 2>&1") == 0) system("termux-battery-status | python3 -m json.tool | head -15");
+    else {
+        FILE *f = fopen("/sys/class/power_supply/battery/capacity", "r"); if (f) { char cap[10]; fgets(cap, sizeof(cap), f); fclose(f); printf("Capacity: %s%%\n", cap); }
+        f = fopen("/sys/class/power_supply/battery/status", "r"); if (f) { char status[20]; fgets(status, sizeof(status), f); fclose(f); printf("Status: %s", status); }
+    }
+}
+
+void cmd_android(void) {
+    if (current_lang == LANG_ID) printf(COLOR_CYAN "\n🤖 Informasi Android:\n" COLOR_RESET);
+    else printf(COLOR_CYAN "\n🤖 Android Information:\n" COLOR_RESET);
+    FILE *f = popen("getprop ro.build.version.release", "r"); if (f) { char version[50]; fgets(version, sizeof(version), f); pclose(f); printf("Android Version: %s", version); }
+    f = popen("getprop ro.build.version.security_patch", "r"); if (f) { char patch[50]; fgets(patch, sizeof(patch), f); pclose(f); printf("Security Patch: %s", patch); }
+    f = popen("getprop ro.product.model", "r"); if (f) { char model[100]; fgets(model, sizeof(model), f); pclose(f); printf("Device Model: %s", model); }
+    f = popen("getprop ro.product.manufacturer", "r"); if (f) { char manu[100]; fgets(manu, sizeof(manu), f); pclose(f); printf("Manufacturer: %s", manu); }
+    printf("Kernel: "); system("uname -a");
+}
+
+// ============================================
+// PACKAGE MANAGER
+// ============================================
+void cmd_pkg_install(char *pkg) {
+    if (!pkg || strlen(pkg) == 0) { printf(COLOR_YELLOW "Usage: pkg install <package>\n" COLOR_RESET); return; }
+    if (current_lang == LANG_ID) printf(COLOR_GREEN "📦 Menginstall %s (sandbox mode)...\n" COLOR_RESET, pkg);
+    else printf(COLOR_GREEN "📦 Installing %s (sandbox mode)...\n" COLOR_RESET, pkg);
+    if (system("which 
